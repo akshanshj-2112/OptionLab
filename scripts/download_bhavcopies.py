@@ -37,6 +37,7 @@ USER_AGENT = (
 MAX_ATTEMPTS = 3
 REQUEST_TIMEOUT_SECONDS = 30
 RETRY_DELAY_SECONDS = 2
+REQUEST_DELAY_SECONDS = 1
 
 
 def generate_candidate_dates(
@@ -91,8 +92,14 @@ def is_valid_zip(file_path: Path) -> bool:
         return False
 
 
-def download_file(url: str, destination: Path) -> bool:
-    """Download a file to a temporary path and validate it before accepting."""
+def download_file(url: str, destination: Path) -> str:
+    """Download, validate, and safely save a ZIP archive.
+
+    Returns:
+        "downloaded": successful download
+        "unavailable": HTTP 404
+        "failed": exhausted retries or invalid archive
+    """
 
     temporary_path = destination.with_suffix(
         destination.suffix + ".part"
@@ -112,6 +119,9 @@ def download_file(url: str, destination: Path) -> bool:
                 end=" ... ",
                 flush=True,
             )
+
+            # Rate-limit every network attempt, including retries.
+            time.sleep(REQUEST_DELAY_SECONDS)
 
             with urllib.request.urlopen(
                 request,
@@ -136,24 +146,25 @@ def download_file(url: str, destination: Path) -> bool:
                     time.sleep(RETRY_DELAY_SECONDS)
                     continue
 
-                return False
+                return "failed"
 
-            # Only move the file into its final location after validation.
+            # Accept the file only after validation.
             temporary_path.replace(destination)
 
             print("Success")
 
-            return True
+            return "downloaded"
 
         except urllib.error.HTTPError as error:
             print(f"HTTP {error.code}")
 
             temporary_path.unlink(missing_ok=True)
 
-            # A 404 is not a temporary failure.
+            # A 404 means this archive is unavailable for this date.
             if error.code == 404:
-                return False
+                return "unavailable"
 
+            # Other HTTP errors may be temporary.
             if attempt < MAX_ATTEMPTS:
                 time.sleep(RETRY_DELAY_SECONDS)
 
@@ -170,7 +181,7 @@ def download_file(url: str, destination: Path) -> bool:
             if attempt < MAX_ATTEMPTS:
                 time.sleep(RETRY_DELAY_SECONDS)
 
-    return False
+    return "failed"
 
 
 def process_date(trading_date: date) -> str:
@@ -182,23 +193,26 @@ def process_date(trading_date: date) -> str:
 
     print(f"\n{trading_date}:")
 
-    # Existing file: validate it before deciding to skip.
+    # Validate an existing archive before skipping it.
     if destination.exists():
 
         if is_valid_zip(destination):
             print("  Already exists and ZIP is valid — skipped.")
-            return "skipped"
+            return "skipped_existing"
 
         print("  Existing file is invalid — attempting replacement.")
 
         destination.unlink()
 
-    success = download_file(url, destination)
+    result = download_file(url, destination)
 
-    if success:
-        return "downloaded"
+    if result == "unavailable":
+        print("  Archive unavailable for this date.")
 
-    return "failed_or_unavailable"
+    elif result == "failed":
+        print("  Download failed after retries.")
+
+    return result
 
 
 def main() -> None:
@@ -244,8 +258,9 @@ def main() -> None:
 
     results = {
         "downloaded": 0,
-        "skipped": 0,
-        "failed_or_unavailable": 0,
+        "skipped_existing": 0,
+        "unavailable": 0,
+        "failed": 0,
     }
 
     for trading_date in candidate_dates:
@@ -258,8 +273,9 @@ def main() -> None:
 
     print(f"Candidate dates:           {len(candidate_dates)}")
     print(f"Successfully downloaded:   {results['downloaded']}")
-    print(f"Already valid / skipped:  {results['skipped']}")
-    print(f"Failed / unavailable:     {results['failed_or_unavailable']}")
+    print(f"Already valid / skipped:  {results['skipped_existing']}")
+    print(f"Unavailable (HTTP 404):   {results['unavailable']}")
+    print(f"Failed after retries:     {results['failed']}")
 
 
 if __name__ == "__main__":
