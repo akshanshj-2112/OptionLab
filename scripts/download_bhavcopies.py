@@ -3,16 +3,19 @@
 
 Raw ZIP files are preserved unchanged. A download is accepted only after
 its ZIP integrity has been checked successfully.
+
+Every processed date is recorded in a persistent CSV audit log.
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import time
 import urllib.error
 import urllib.request
 import zipfile
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 
@@ -26,6 +29,9 @@ RAW_DATA_DIR = (
     / "historical"
 )
 
+LOG_DIR = PROJECT_ROOT / "data" / "logs"
+LOG_FILE = LOG_DIR / "bhavcopy_download_log.csv"
+
 BASE_URL = "https://nsearchives.nseindia.com/content/fo"
 
 USER_AGENT = (
@@ -38,6 +44,16 @@ MAX_ATTEMPTS = 3
 REQUEST_TIMEOUT_SECONDS = 30
 RETRY_DELAY_SECONDS = 2
 REQUEST_DELAY_SECONDS = 1
+
+LOG_FIELDS = [
+    "timestamp",
+    "trade_date",
+    "filename",
+    "url",
+    "status",
+    "attempts",
+    "details",
+]
 
 
 def generate_candidate_dates(
@@ -92,13 +108,40 @@ def is_valid_zip(file_path: Path) -> bool:
         return False
 
 
-def download_file(url: str, destination: Path) -> str:
+def append_log_record(record: dict) -> None:
+    """Append one download result to the persistent CSV audit log."""
+
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+    log_exists = LOG_FILE.exists()
+
+    with LOG_FILE.open(
+        "a",
+        newline="",
+        encoding="utf-8",
+    ) as file:
+
+        writer = csv.DictWriter(
+            file,
+            fieldnames=LOG_FIELDS,
+        )
+
+        if not log_exists or LOG_FILE.stat().st_size == 0:
+            writer.writeheader()
+
+        writer.writerow(record)
+
+
+def download_file(
+    url: str,
+    destination: Path,
+) -> tuple[str, int, str]:
     """Download, validate, and safely save a ZIP archive.
 
     Returns:
-        "downloaded": successful download
-        "unavailable": HTTP 404
-        "failed": exhausted retries or invalid archive
+        status: downloaded, unavailable, or failed
+        attempts: number of network attempts made
+        details: explanatory information
     """
 
     temporary_path = destination.with_suffix(
@@ -112,7 +155,10 @@ def download_file(url: str, destination: Path) -> str:
         },
     )
 
+    last_error = ""
+
     for attempt in range(1, MAX_ATTEMPTS + 1):
+
         try:
             print(
                 f"  Attempt {attempt}/{MAX_ATTEMPTS}",
@@ -138,7 +184,9 @@ def download_file(url: str, destination: Path) -> str:
                         file.write(chunk)
 
             if not is_valid_zip(temporary_path):
-                print("Downloaded file failed ZIP validation.")
+                last_error = "Downloaded file failed ZIP validation."
+
+                print(last_error)
 
                 temporary_path.unlink(missing_ok=True)
 
@@ -146,23 +194,26 @@ def download_file(url: str, destination: Path) -> str:
                     time.sleep(RETRY_DELAY_SECONDS)
                     continue
 
-                return "failed"
+                return "failed", attempt, last_error
 
             # Accept the file only after validation.
             temporary_path.replace(destination)
 
             print("Success")
 
-            return "downloaded"
+            return "downloaded", attempt, "ZIP validation successful"
 
         except urllib.error.HTTPError as error:
-            print(f"HTTP {error.code}")
+
+            last_error = f"HTTP {error.code}"
+
+            print(last_error)
 
             temporary_path.unlink(missing_ok=True)
 
             # A 404 means this archive is unavailable for this date.
             if error.code == 404:
-                return "unavailable"
+                return "unavailable", attempt, last_error
 
             # Other HTTP errors may be temporary.
             if attempt < MAX_ATTEMPTS:
@@ -174,18 +225,20 @@ def download_file(url: str, destination: Path) -> str:
             OSError,
         ) as error:
 
-            print(f"Network error: {error}")
+            last_error = f"Network error: {error}"
+
+            print(last_error)
 
             temporary_path.unlink(missing_ok=True)
 
             if attempt < MAX_ATTEMPTS:
                 time.sleep(RETRY_DELAY_SECONDS)
 
-    return "failed"
+    return "failed", MAX_ATTEMPTS, last_error
 
 
-def process_date(trading_date: date) -> str:
-    """Process one candidate date."""
+def process_date(trading_date: date) -> dict:
+    """Process one candidate date and return its audit information."""
 
     filename = build_filename(trading_date)
     destination = RAW_DATA_DIR / filename
@@ -198,21 +251,33 @@ def process_date(trading_date: date) -> str:
 
         if is_valid_zip(destination):
             print("  Already exists and ZIP is valid — skipped.")
-            return "skipped_existing"
+
+            return {
+                "status": "skipped_existing",
+                "attempts": 0,
+                "details": "Valid archive already existed",
+            }
 
         print("  Existing file is invalid — attempting replacement.")
 
         destination.unlink()
 
-    result = download_file(url, destination)
+    status, attempts, details = download_file(
+        url,
+        destination,
+    )
 
-    if result == "unavailable":
+    if status == "unavailable":
         print("  Archive unavailable for this date.")
 
-    elif result == "failed":
+    elif status == "failed":
         print("  Download failed after retries.")
 
-    return result
+    return {
+        "status": status,
+        "attempts": attempts,
+        "details": details,
+    }
 
 
 def main() -> None:
@@ -241,6 +306,7 @@ def main() -> None:
         raise ValueError("End date cannot be earlier than start date.")
 
     RAW_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
 
     candidate_dates = generate_candidate_dates(
         start_date,
@@ -255,6 +321,7 @@ def main() -> None:
     print(f"End date:         {end_date}")
     print(f"Candidate dates:  {len(candidate_dates)}")
     print(f"Output directory: {RAW_DATA_DIR}")
+    print(f"Audit log:        {LOG_FILE}")
 
     results = {
         "downloaded": 0,
@@ -264,8 +331,27 @@ def main() -> None:
     }
 
     for trading_date in candidate_dates:
+
         result = process_date(trading_date)
-        results[result] += 1
+
+        results[result["status"]] += 1
+
+        filename = build_filename(trading_date)
+        url = build_url(filename)
+
+        log_record = {
+            "timestamp": datetime.now().astimezone().isoformat(
+                timespec="seconds"
+            ),
+            "trade_date": trading_date.isoformat(),
+            "filename": filename,
+            "url": url,
+            "status": result["status"],
+            "attempts": result["attempts"],
+            "details": result["details"],
+        }
+
+        append_log_record(log_record)
 
     print("\n" + "=" * 60)
     print("DOWNLOAD SUMMARY")
@@ -276,6 +362,9 @@ def main() -> None:
     print(f"Already valid / skipped:  {results['skipped_existing']}")
     print(f"Unavailable (HTTP 404):   {results['unavailable']}")
     print(f"Failed after retries:     {results['failed']}")
+
+    print(f"\nAudit log saved to:")
+    print(LOG_FILE)
 
 
 if __name__ == "__main__":

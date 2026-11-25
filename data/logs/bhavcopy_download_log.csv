@@ -1,0 +1,3 @@
+timestamp,trade_date,filename,url,status,attempts,details
+2026-11-25T15:56:58+05:30,2026-11-20,BhavCopy_NSE_FO_0_0_0_20261120_F_0000.csv.zip,https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20261120_F_0000.csv.zip,skipped_existing,0,Valid archive already existed
+2026-11-25T15:57:30+05:30,2026-11-24,BhavCopy_NSE_FO_0_0_0_20261124_F_0000.csv.zip,https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20261124_F_0000.csv.zip,unavailable,1,HTTP 404
