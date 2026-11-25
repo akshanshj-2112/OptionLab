@@ -64,7 +64,7 @@ expected_columns = [
 print("\nColumn validation:")
 print(f"Expected columns: {len(expected_columns)}")
 print(f"Actual columns:   {len(df.columns)}")
-print(f"Columns match:   {list(df.columns) == expected_columns}")
+print(f"Columns match:    {list(df.columns) == expected_columns}")
 
 
 # --------------------------------------------------
