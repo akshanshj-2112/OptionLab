@@ -1,3 +1,18 @@
 timestamp,trade_date,filename,url,status,attempts,details
 2026-11-25T15:56:58+05:30,2026-11-20,BhavCopy_NSE_FO_0_0_0_20261120_F_0000.csv.zip,https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20261120_F_0000.csv.zip,skipped_existing,0,Valid archive already existed
 2026-11-25T15:57:30+05:30,2026-11-24,BhavCopy_NSE_FO_0_0_0_20261124_F_0000.csv.zip,https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20261124_F_0000.csv.zip,unavailable,1,HTTP 404
+2026-11-25T15:59:41+05:30,2026-11-02,BhavCopy_NSE_FO_0_0_0_20261102_F_0000.csv.zip,https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20261102_F_0000.csv.zip,downloaded,1,ZIP validation successful
+2026-11-25T15:59:42+05:30,2026-11-03,BhavCopy_NSE_FO_0_0_0_20261103_F_0000.csv.zip,https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20261103_F_0000.csv.zip,downloaded,1,ZIP validation successful
+2026-11-25T15:59:43+05:30,2026-11-04,BhavCopy_NSE_FO_0_0_0_20261104_F_0000.csv.zip,https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20261104_F_0000.csv.zip,downloaded,1,ZIP validation successful
+2026-11-25T15:59:45+05:30,2026-11-05,BhavCopy_NSE_FO_0_0_0_20261105_F_0000.csv.zip,https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20261105_F_0000.csv.zip,downloaded,1,ZIP validation successful
+2026-11-25T15:59:46+05:30,2026-11-06,BhavCopy_NSE_FO_0_0_0_20261106_F_0000.csv.zip,https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20261106_F_0000.csv.zip,downloaded,1,ZIP validation successful
+2026-11-25T15:59:47+05:30,2026-11-09,BhavCopy_NSE_FO_0_0_0_20261109_F_0000.csv.zip,https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20261109_F_0000.csv.zip,downloaded,1,ZIP validation successful
+2026-11-25T15:59:48+05:30,2026-11-10,BhavCopy_NSE_FO_0_0_0_20261110_F_0000.csv.zip,https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20261110_F_0000.csv.zip,unavailable,1,HTTP 404
+2026-11-25T15:59:50+05:30,2026-11-11,BhavCopy_NSE_FO_0_0_0_20261111_F_0000.csv.zip,https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20261111_F_0000.csv.zip,downloaded,1,ZIP validation successful
+2026-11-25T15:59:51+05:30,2026-11-12,BhavCopy_NSE_FO_0_0_0_20261112_F_0000.csv.zip,https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20261112_F_0000.csv.zip,downloaded,1,ZIP validation successful
+2026-11-25T15:59:52+05:30,2026-11-13,BhavCopy_NSE_FO_0_0_0_20261113_F_0000.csv.zip,https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20261113_F_0000.csv.zip,downloaded,1,ZIP validation successful
+2026-11-25T15:59:52+05:30,2026-11-16,BhavCopy_NSE_FO_0_0_0_20261116_F_0000.csv.zip,https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20261116_F_0000.csv.zip,skipped_existing,0,Valid archive already existed
+2026-11-25T15:59:52+05:30,2026-11-17,BhavCopy_NSE_FO_0_0_0_20261117_F_0000.csv.zip,https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20261117_F_0000.csv.zip,skipped_existing,0,Valid archive already existed
+2026-11-25T15:59:52+05:30,2026-11-18,BhavCopy_NSE_FO_0_0_0_20261118_F_0000.csv.zip,https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20261118_F_0000.csv.zip,skipped_existing,0,Valid archive already existed
+2026-11-25T15:59:52+05:30,2026-11-19,BhavCopy_NSE_FO_0_0_0_20261119_F_0000.csv.zip,https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20261119_F_0000.csv.zip,skipped_existing,0,Valid archive already existed
+2026-11-25T15:59:52+05:30,2026-11-20,BhavCopy_NSE_FO_0_0_0_20261120_F_0000.csv.zip,https://nsearchives.nseindia.com/content/fo/BhavCopy_NSE_FO_0_0_0_20261120_F_0000.csv.zip,skipped_existing,0,Valid archive already existed
