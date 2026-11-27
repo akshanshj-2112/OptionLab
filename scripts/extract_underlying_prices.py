@@ -1,18 +1,16 @@
+"""Extract daily NIFTY and BANKNIFTY underlying prices from consolidated
+historical NSE F&O data.
 
-"""Extract daily NIFTY and BANKNIFTY underlying prices from NSE F&O bhavcopies.
+The underlying price is sourced from the `underlying_price` field of option
+records. One observation is produced per symbol and trading date.
 
-The underlying price is sourced from the UndrlygPric field of option records.
-One observation is produced per symbol and trading date.
-
-This is an initial research dataset. The extracted prices should later be
+This is an initial research dataset. Extracted prices should later be
 cross-validated against an independent spot-index data source.
 """
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
-from zipfile import ZipFile
 
 import pandas as pd
 
@@ -23,134 +21,34 @@ import pandas as pd
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-RAW_DATA_DIR = PROJECT_ROOT / "data" / "raw" / "options_chain" / "historical"
+INPUT_FILE = (
+    PROJECT_ROOT
+    / "data"
+    / "processed"
+    / "historical_options"
+    / "nifty_banknifty_2024-11-27_to_2026-11-27.csv"
+)
 
-OUTPUT_DIR = PROJECT_ROOT / "data" / "processed" / "underlying_prices"
+OUTPUT_DIR = (
+    PROJECT_ROOT
+    / "data"
+    / "processed"
+    / "underlying_prices"
+)
 
 OUTPUT_FILE = OUTPUT_DIR / "daily_underlying_prices.csv"
 
 TARGET_SYMBOLS = {"NIFTY", "BANKNIFTY"}
 
+CHUNK_SIZE = 250_000
+
 REQUIRED_COLUMNS = {
-    "TradDt",
-    "TckrSymb",
-    "FinInstrmTp",
-    "OptnTp",
-    "UndrlygPric",
+    "trade_date",
+    "underlying",
+    "underlying_price",
+    "option_type",
+    "source_file",
 }
-
-ARCHIVE_DATE_PATTERN = re.compile(r"_(\d{8})_F_0000\.csv\.zip$")
-
-
-# ---------------------------------------------------------------------------
-# Helper functions
-# ---------------------------------------------------------------------------
-
-def get_archive_date(archive_path: Path) -> pd.Timestamp:
-    """Extract the trading date encoded in the archive filename."""
-
-    match = ARCHIVE_DATE_PATTERN.search(archive_path.name)
-
-    if not match:
-        raise ValueError(
-            f"Could not extract date from archive filename: "
-            f"{archive_path.name}"
-        )
-
-    return pd.to_datetime(match.group(1), format="%Y%m%d")
-
-
-def read_bhavcopy_archive(archive_path: Path) -> pd.DataFrame:
-    """Read the CSV contained inside a bhavcopy ZIP archive."""
-
-    with ZipFile(archive_path) as archive:
-        csv_members = [
-            name for name in archive.namelist()
-            if name.lower().endswith(".csv")
-        ]
-
-        if len(csv_members) != 1:
-            raise ValueError(
-                f"Expected exactly one CSV in {archive_path.name}, "
-                f"found {len(csv_members)}"
-            )
-
-        with archive.open(csv_members[0]) as file:
-            return pd.read_csv(file)
-
-
-def extract_daily_prices_from_archive(
-    archive_path: Path,
-) -> list[dict]:
-    """Extract one daily underlying-price observation per target symbol."""
-
-    archive_date = get_archive_date(archive_path)
-
-    df = read_bhavcopy_archive(archive_path)
-
-    missing_columns = REQUIRED_COLUMNS - set(df.columns)
-
-    if missing_columns:
-        raise ValueError(
-            f"{archive_path.name} is missing required columns: "
-            f"{sorted(missing_columns)}"
-        )
-
-    # Keep only the two indices we currently research.
-    df = df[df["TckrSymb"].isin(TARGET_SYMBOLS)].copy()
-
-    # Keep option records only.
-    df = df[df["OptnTp"].isin(["CE", "PE"])].copy()
-
-    # Convert underlying prices to numeric.
-    df["UndrlygPric"] = pd.to_numeric(
-        df["UndrlygPric"],
-        errors="coerce",
-    )
-
-    # Use only positive underlying prices.
-    valid_price_rows = df[df["UndrlygPric"] > 0].copy()
-
-    results = []
-
-    for symbol in sorted(TARGET_SYMBOLS):
-
-        symbol_rows = df[df["TckrSymb"] == symbol]
-
-        valid_rows = valid_price_rows[
-            valid_price_rows["TckrSymb"] == symbol
-        ]
-
-        unique_prices = sorted(
-            valid_rows["UndrlygPric"].dropna().unique().tolist()
-        )
-
-        source_row_count = len(symbol_rows)
-        valid_price_row_count = len(valid_rows)
-        unique_price_count = len(unique_prices)
-
-        # We expect one consistent underlying price per symbol per date.
-        price_consistent = unique_price_count == 1
-
-        if price_consistent:
-            underlying_price = unique_prices[0]
-        else:
-            underlying_price = float("nan")
-
-        results.append(
-            {
-                "trade_date": archive_date.date(),
-                "symbol": symbol,
-                "underlying_price": underlying_price,
-                "source_row_count": source_row_count,
-                "valid_price_row_count": valid_price_row_count,
-                "unique_price_count": unique_price_count,
-                "price_consistent": price_consistent,
-                "source_archive": archive_path.name,
-            }
-        )
-
-    return results
 
 
 # ---------------------------------------------------------------------------
@@ -159,71 +57,188 @@ def extract_daily_prices_from_archive(
 
 def main() -> None:
 
-    archives = sorted(RAW_DATA_DIR.glob("*.zip"))
-
-    if not archives:
+    if not INPUT_FILE.exists():
         raise FileNotFoundError(
-            f"No ZIP archives found in {RAW_DATA_DIR}"
+            f"Consolidated dataset not found:\n{INPUT_FILE}"
         )
 
-    print("=" * 70)
+    print("=" * 80)
     print("OPTIONLAB — DAILY UNDERLYING PRICE EXTRACTION")
-    print("=" * 70)
+    print("=" * 80)
 
-    print(f"Raw archive directory: {RAW_DATA_DIR}")
-    print(f"Archives found:       {len(archives)}")
+    print(f"Input file:  {INPUT_FILE}")
+    print(f"Output file: {OUTPUT_FILE}")
+    print(f"Chunk size:  {CHUNK_SIZE:,}")
     print()
 
-    all_results = []
+    # Each key represents one underlying/date combination.
+    #
+    # We accumulate:
+    # - total source rows
+    # - valid-price rows
+    # - unique underlying prices
+    # - source files
+    #
+    # This lets us process the large dataset in chunks without loading
+    # the entire 304 MB CSV into memory at once.
 
-    failed_archives = []
+    aggregates: dict[tuple[pd.Timestamp, str], dict] = {}
 
-    for i, archive_path in enumerate(archives, start=1):
+    total_rows_processed = 0
+    failed_chunks = 0
 
-        try:
-            results = extract_daily_prices_from_archive(archive_path)
+    reader = pd.read_csv(
+        INPUT_FILE,
+        usecols=list(REQUIRED_COLUMNS),
+        chunksize=CHUNK_SIZE,
+    )
 
-            all_results.extend(results)
+    for chunk_number, chunk in enumerate(reader, start=1):
 
-            print(
-                f"[{i:>3}/{len(archives)}] "
-                f"Processed: {archive_path.name}"
+        total_rows_processed += len(chunk)
+
+        print(
+            f"Processing chunk {chunk_number:,} "
+            f"({len(chunk):,} rows)..."
+        )
+
+        # ---------------------------------------------------------------
+        # Validate required columns
+        # ---------------------------------------------------------------
+
+        missing_columns = REQUIRED_COLUMNS - set(chunk.columns)
+
+        if missing_columns:
+            raise ValueError(
+                f"Input is missing required columns: "
+                f"{sorted(missing_columns)}"
             )
 
-        except Exception as error:
+        # ---------------------------------------------------------------
+        # Filter target underlyings and option records
+        # ---------------------------------------------------------------
 
-            failed_archives.append(
-                {
-                    "archive": archive_path.name,
-                    "error": str(error),
+        chunk = chunk[
+            chunk["underlying"].isin(TARGET_SYMBOLS)
+        ].copy()
+
+        chunk = chunk[
+            chunk["option_type"].isin(["CE", "PE"])
+        ].copy()
+
+        if chunk.empty:
+            continue
+
+        # ---------------------------------------------------------------
+        # Convert fields
+        # ---------------------------------------------------------------
+
+        chunk["trade_date"] = pd.to_datetime(
+            chunk["trade_date"],
+            errors="coerce",
+        )
+
+        chunk["underlying_price"] = pd.to_numeric(
+            chunk["underlying_price"],
+            errors="coerce",
+        )
+
+        # ---------------------------------------------------------------
+        # Aggregate within the current chunk
+        # ---------------------------------------------------------------
+
+        for (trade_date, symbol), group in chunk.groupby(
+            ["trade_date", "underlying"],
+            sort=False,
+        ):
+
+            if pd.isna(trade_date):
+                failed_chunks += 1
+                continue
+
+            key = (trade_date, symbol)
+
+            if key not in aggregates:
+
+                aggregates[key] = {
+                    "source_row_count": 0,
+                    "valid_price_row_count": 0,
+                    "prices": set(),
+                    "source_files": set(),
                 }
+
+            aggregate = aggregates[key]
+
+            aggregate["source_row_count"] += len(group)
+
+            valid_prices = group.loc[
+                group["underlying_price"] > 0,
+                "underlying_price",
+            ]
+
+            aggregate["valid_price_row_count"] += len(
+                valid_prices
             )
 
-            print(
-                f"[{i:>3}/{len(archives)}] "
-                f"ERROR: {archive_path.name}"
+            aggregate["prices"].update(
+                valid_prices.unique().tolist()
             )
 
-            print(f"      {error}")
+            aggregate["source_files"].update(
+                group["source_file"].dropna().unique().tolist()
+            )
 
-    if not all_results:
+    # -------------------------------------------------------------------
+    # Build final output
+    # -------------------------------------------------------------------
+
+    results = []
+
+    for (trade_date, symbol), aggregate in aggregates.items():
+
+        unique_prices = sorted(aggregate["prices"])
+
+        unique_price_count = len(unique_prices)
+
+        price_consistent = unique_price_count == 1
+
+        if price_consistent:
+            underlying_price = unique_prices[0]
+        else:
+            underlying_price = float("nan")
+
+        source_files = sorted(aggregate["source_files"])
+
+        results.append(
+            {
+                "trade_date": trade_date,
+                "symbol": symbol,
+                "underlying_price": underlying_price,
+                "source_row_count": aggregate["source_row_count"],
+                "valid_price_row_count": (
+                    aggregate["valid_price_row_count"]
+                ),
+                "unique_price_count": unique_price_count,
+                "price_consistent": price_consistent,
+                "source_file_count": len(source_files),
+                "source_files": ";".join(source_files),
+            }
+        )
+
+    if not results:
         raise RuntimeError(
             "Extraction produced no underlying-price observations."
         )
 
-    output_df = pd.DataFrame(all_results)
-
-    output_df["trade_date"] = pd.to_datetime(
-        output_df["trade_date"]
-    )
+    output_df = pd.DataFrame(results)
 
     output_df = output_df.sort_values(
         ["trade_date", "symbol"]
     ).reset_index(drop=True)
 
-    # -----------------------------------------------------------------------
+    # -------------------------------------------------------------------
     # Validation
-    # -----------------------------------------------------------------------
+    # -------------------------------------------------------------------
 
     duplicate_keys = output_df.duplicated(
         subset=["trade_date", "symbol"]
@@ -237,31 +252,66 @@ def main() -> None:
         output_df["underlying_price"] <= 0
     )
 
-    print()
-    print("=" * 70)
-    print("VALIDATION SUMMARY")
-    print("=" * 70)
+    missing_dates = output_df["trade_date"].isna()
 
-    print(f"Output rows:               {len(output_df):,}")
-    print(f"Expected symbols:           {len(TARGET_SYMBOLS)}")
+    # Expected: two observations for each trading date,
+    # one for NIFTY and one for BANKNIFTY.
+    date_symbol_counts = (
+        output_df.groupby("trade_date")["symbol"].nunique()
+    )
+
+    incomplete_dates = date_symbol_counts[
+        date_symbol_counts != len(TARGET_SYMBOLS)
+    ]
+
+    # -------------------------------------------------------------------
+    # Display validation summary
+    # -------------------------------------------------------------------
+
+    print()
+    print("=" * 80)
+    print("VALIDATION SUMMARY")
+    print("=" * 80)
+
+    print(f"Input rows processed:          {total_rows_processed:,}")
+    print(f"Output rows:                  {len(output_df):,}")
+    print(f"Expected symbols:              {len(TARGET_SYMBOLS)}")
     print(
-        f"Unique trading dates:       "
+        f"Unique trading dates:          "
         f"{output_df['trade_date'].nunique():,}"
     )
+
     print(
-        f"Duplicate date/symbol keys: "
+        f"Duplicate date/symbol keys:    "
         f"{duplicate_keys.sum():,}"
     )
-    print(f"Missing prices:             {missing_prices.sum():,}")
+
+    print(f"Missing dates:                 {missing_dates.sum():,}")
+
     print(
-        f"Inconsistent price groups:  "
+        f"Missing prices:                "
+        f"{missing_prices.sum():,}"
+    )
+
+    print(
+        f"Inconsistent price groups:     "
         f"{inconsistent_prices.sum():,}"
     )
+
     print(
-        f"Non-positive prices:        "
+        f"Non-positive prices:           "
         f"{non_positive_prices.sum():,}"
     )
-    print(f"Failed archives:            {len(failed_archives):,}")
+
+    print(
+        f"Dates missing one symbol:      "
+        f"{len(incomplete_dates):,}"
+    )
+
+    print(
+        f"Aggregation errors:            "
+        f"{failed_chunks:,}"
+    )
 
     print()
     print("Rows by symbol:")
@@ -279,9 +329,9 @@ def main() -> None:
         f"{output_df['trade_date'].max().date()}"
     )
 
-    # -----------------------------------------------------------------------
+    # -------------------------------------------------------------------
     # Save output
-    # -----------------------------------------------------------------------
+    # -------------------------------------------------------------------
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -292,15 +342,15 @@ def main() -> None:
     )
 
     print()
-    print("=" * 70)
+    print("=" * 80)
     print("OUTPUT")
-    print("=" * 70)
+    print("=" * 80)
 
     print(f"Saved to: {OUTPUT_FILE}")
 
-    # -----------------------------------------------------------------------
+    # -------------------------------------------------------------------
     # Display sample data
-    # -----------------------------------------------------------------------
+    # -------------------------------------------------------------------
 
     print()
     print("First 10 observations:")
@@ -316,25 +366,10 @@ def main() -> None:
         output_df.tail(10).to_string(index=False)
     )
 
-    # -----------------------------------------------------------------------
-    # Failed archive report
-    # -----------------------------------------------------------------------
-
-    if failed_archives:
-
-        print()
-        print("=" * 70)
-        print("FAILED ARCHIVES")
-        print("=" * 70)
-
-        for item in failed_archives:
-            print(item["archive"])
-            print(f"  Error: {item['error']}")
-
     print()
-    print("=" * 70)
+    print("=" * 80)
     print("EXTRACTION COMPLETE")
-    print("=" * 70)
+    print("=" * 80)
 
 
 if __name__ == "__main__":
