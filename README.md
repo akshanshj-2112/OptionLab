@@ -38,7 +38,7 @@ Cleaned EOD Option Chains (NIFTY & BANKNIFTY)
 ### 1. Expiry-Specific Implied Forward & Black-76 IV Inversion
 Cash index spot prices and listed options diverge due to funding carry and dividend expectations. Rather than assuming a synthetic dividend yield, OptionLab extracts the market-implied forward $F_T$ per expiry directly from the three nearest liquid ATM call/put pairs via **put-call parity**:
 
-$$F_T = \operatorname{median}_{i \in \text{ATM}_3}\Big(K_i + e^{rT}(C_i - P_i)\Big)$$
+$$F_T = \mathrm{median}_{i \in \mathrm{ATM}_3}\Big(K_i + e^{rT}(C_i - P_i)\Big)$$
 
 Using $F_T$, the engine inverts the European **Black-76 ATM straddle** price via Brent's root-finding algorithm (`scipy.optimize.brentq`) to recover the exact expiry-specific ATM implied volatility $\sigma_{\text{IV}}(T)$. For chain-wide analytics (`src/optionlab/pricing/`), OptionLab also implements independent Black-Scholes pricing, analytical Greeks ($\Delta, \Gamma, \mathcal{V}, \Theta, \rho$), bracketed bisection IV, and Vega-guarded Newton-Raphson IV with no-arbitrage price bound checks.
 
@@ -71,13 +71,13 @@ $$\Pi(S_T) = a_j + b_j S_T, \qquad S_T = F_T \exp\!\left(-\frac{1}{2}\sigma_{\te
 
 ### Feature Engineering (`src/optionlab/volatility/features.py`)
 All features at date $t$ are strictly past-only and annualized by $\sqrt{252}$:
-* **Price & Realized Volatility (HAR-RV):** 1-day log return, annualized absolute return, rolling realized volatility across 5d / 10d / 20d / 60d windows, 20-day downside semi-volatility ($\text{downside\_rv\_20d}$), RiskMetrics EWMA ($\lambda = 0.94$), short-to-medium vol ratio ($\text{rv\_5d} / \text{rv\_20d}$), and 5d / 20d price momentum.
+* **Price & Realized Volatility (HAR-RV):** 1-day log return, annualized absolute return, rolling realized volatility across 5d / 10d / 20d / 60d windows, 20-day downside semi-volatility (`downside_rv_20d`), RiskMetrics EWMA ($\lambda = 0.94$), short-to-medium vol ratio (`rv_5d / rv_20d`), and 5d / 20d price momentum.
 * **Option-Chain IV Surface & Flow:** Near-ATM implied volatility (`atm_iv`), OTM put-call IV skew (`iv_skew`), term-structure slope (`iv_term_slope`), log put-call volume ratio (`log_pcr_volume`), implied-to-realized vol ratios (`iv_rv20_ratio`, `iv_rv5_ratio`), 5-day IV change, and 60-day IV rank.
 
 ### Econometric & ML Model Suite (`src/optionlab/volatility/`)
 | Model | Family | Key Technical Details |
 | :--- | :--- | :--- |
-| **GJR-GARCH(1,1)-t** | Parametric Econometric | Built from scratch via `L-BFGS-B` MLE with asymmetric leverage term $\gamma \mathbb{I}(r_{t-1}<0)$ and Student-$t$ fat tails ($\nu > 2$). Supports forward variance filtering across test steps without parameter refitting. |
+| **GJR-GARCH(1,1)-t** | Parametric Econometric | Built from scratch via `L-BFGS-B` MLE with asymmetric leverage term $\gamma \mathbf{1}(r_{t-1}<0)$ and Student-$t$ fat tails ($\nu > 2$). Supports forward variance filtering across test steps without parameter refitting. |
 | **HAR-RV-IV (Ridge)** | Linear Regularized | Standardized `Ridge(alpha=10.0)` on multi-horizon RV, downside RV, and IV surface features. |
 | **XGBoost (QLIKE)** | Gradient Boosting | Custom exact **QLIKE variance loss** objective trained in log-variance space $z = \ln(\hat{\sigma}^2)$. |
 | **HistGradientBoosting** | Gradient Boosting | Regularized histogram GBDT (`max_depth=3`, `min_samples_leaf=15`, `l2_regularization=1.0`). |
