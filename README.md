@@ -145,11 +145,11 @@ Evaluated strictly out-of-sample across **67 settled trades** (`2025-08-26` to `
 
 ---
 
-## Roadmap
+## Current Scope & Limitations
 
-* Add asymmetric/convex multi-leg strategy builders (**Call/Put Ratio Backspreads**, **Broken-Wing Butterflies**, **Skewed Iron Condors**).
-* Add portfolio-level Greeks ($\Delta, \Gamma, \mathcal{V}$) and SPAN + exposure margin utilization tracking.
-* Integrate live L1 bid/ask order-book feeds for intraday execution realism.
+* **Supported Strategies:** Defined-risk vertical spreads (`BULL_CALL`, `BEAR_CALL`, `BULL_PUT`, `BEAR_PUT`), Long ATM Straddles, and Short ATM Iron Butterflies.
+* **Market Data Basis:** Uses official NSE UDiFF EOD Bhavcopy daily closes plus a 25 bps slippage model rather than live intraday bid/ask order-book feeds.
+* **Single-Position Sizing:** Sizes each trade independently against the configured per-trade risk budget rather than modeling multi-position portfolio margin (SPAN + exposure).
 
 ---
 
