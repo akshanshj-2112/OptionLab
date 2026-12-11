@@ -119,8 +119,9 @@ def test_recommender_surfaces_positive_ev_short_vol_when_ml_vol_below_iv() -> No
     assert all(r.expected_pnl > 0.0 for r in recs)
     assert all(r.vol_bias == "short_vol" for r in recs)
     # Ranked strictly descending by Expected Sharpe
-    sharpes = [r.expected_sharpe for r in recs]
-    assert sharpes == sorted(sharpes, reverse=True)
+    # Ranked strictly descending by Annualized Expected Return on Risk
+    rors = [r.annualized_expected_ror for r in recs]
+    assert rors == sorted(rors, reverse=True)
 
 
 def test_recommender_stays_in_cash_when_no_vol_edge_exists() -> None:

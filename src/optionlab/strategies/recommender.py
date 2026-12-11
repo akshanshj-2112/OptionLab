@@ -2,9 +2,10 @@
 
 Ranks liquid, defined-risk NIFTY/BANKNIFTY structures using exact multi-leg
 payoff integration under an expiry-specific put-call-parity forward and
-additive-variance blended volatility (ML horizon forecast + expiry ATM IV).
-Includes strict market-microstructure guardrails (OTM/ATM execution,
-no-arbitrage intrinsic floor, and IV continuity) to reject stale EOD prints.
+skew-preserving, additive-variance blended volatility (ML horizon forecast +
+expiry ATM IV). Enforces configurable minimum reward-to-risk, minimum POP,
+and maximum lot-count guardrails while ranking by annualized expected return
+on max loss.
 """
 
 from __future__ import annotations
@@ -50,6 +51,9 @@ class UserRiskProfile:
     top_n: int = 5
     risk_free_rate: float = 0.065
     forecast_horizon_days: int = 7  # 5 trading days ~= 7 calendar days
+    min_reward_to_risk: float = 0.50  # Require Max Profit / Max Loss >= 0.50
+    min_pop: float = 0.45  # Require Probability of Profit >= 45%
+    max_lots: int = 10  # Cap executable lots per trade
     require_positive_ev: bool = True
 
     def __post_init__(self) -> None:
@@ -67,6 +71,12 @@ class UserRiskProfile:
             raise ValueError("top_n must be at least 1.")
         if self.forecast_horizon_days < 1:
             raise ValueError("forecast_horizon_days must be at least 1.")
+        if self.min_reward_to_risk < 0.0:
+            raise ValueError("min_reward_to_risk must be non-negative.")
+        if not 0.0 <= self.min_pop <= 1.0:
+            raise ValueError("min_pop must be between 0.0 and 1.0.")
+        if self.max_lots < 1:
+            raise ValueError("max_lots must be at least 1.")
 
     @property
     def target_risk_rupees(self) -> float:
@@ -89,6 +99,7 @@ class StrategyRecommendation:
     trade_date: str
     expiry_date: str
     dte: int
+    legs: list[OptionLeg]
     legs_summary: str
     lots: int
     lot_size: int
@@ -97,9 +108,11 @@ class StrategyRecommendation:
     effective_vol: float
     max_loss_total: float
     max_profit_total: float | None
+    reward_to_risk: float | None
     expected_pnl: float
     pnl_std: float
     expected_return_on_risk: float
+    annualized_expected_ror: float
     expected_sharpe: float
     risk_pct_of_capital: float
     risk_fit_status: str  # "exact" or "within_tolerance"
@@ -384,12 +397,13 @@ def _size_position(
     max_loss_per_lot: float,
     profile: UserRiskProfile,
 ) -> tuple[int, str]:
-    """Compute executable lot count with soft risk tolerance."""
+    """Compute executable lot count with soft risk tolerance and max-lot cap."""
     if max_loss_per_lot <= 0 or max_loss_per_lot > profile.hard_max_risk_rupees:
         return 0, "exceeds_limit"
     if max_loss_per_lot > profile.target_risk_rupees:
         return 1, "within_tolerance"
-    lots = max(1, int(profile.target_risk_rupees // max_loss_per_lot))
+    raw_lots = max(1, int(profile.target_risk_rupees // max_loss_per_lot))
+    lots = min(raw_lots, profile.max_lots)
     return lots, "exact"
 
 
@@ -426,7 +440,7 @@ def recommend_strategies(
     atm_iv: float | None = None,
     cost_model: NSEOptionCostModel = NSEOptionCostModel(),
 ) -> list[StrategyRecommendation]:
-    """Generate and rank top strategies by annualized Expected Sharpe."""
+    """Generate and rank top strategies by annualized expected return on max loss."""
     if entry_chain.empty:
         return []
 
@@ -494,8 +508,13 @@ def recommend_strategies(
     ) -> None:
         if total_max_loss <= 0 or total_max_loss > profile.hard_max_risk_rupees * 1.02:
             return
-        if total_max_profit is not None and total_max_profit <= 0.0:
-            return
+        reward_to_risk: float | None = None
+        if total_max_profit is not None:
+            if total_max_profit <= 0.0:
+                return
+            reward_to_risk = float(total_max_profit / total_max_loss)
+            if reward_to_risk < profile.min_reward_to_risk:
+                return
 
         dte, fwd, exp_iv, eff_vol = expiry_params[expiry]
         t_years = dte / 365.0
@@ -515,7 +534,12 @@ def recommend_strategies(
             if abs(leg_ivs[0] - leg_ivs[1]) > max_allowed_iv_gap:
                 return
 
-        net_vega = _black76_net_vega(fwd, t_years, profile.risk_free_rate, exp_iv, legs)
+        # Skew-preserving valuation: scale local leg IV by ML/IV ratio rather than flat ATM vol
+        mean_leg_iv = float(np.mean(leg_ivs))
+        vol_scale = (eff_vol / exp_iv) if exp_iv > 1e-6 else 1.0
+        eval_vol = float(np.clip(mean_leg_iv * vol_scale, 0.01, 3.00))
+
+        net_vega = _black76_net_vega(fwd, t_years, profile.risk_free_rate, mean_leg_iv, legs)
         if net_vega > 1e-6:
             vol_bias = "long_vol"
         elif net_vega < -1e-6:
@@ -527,7 +551,7 @@ def recommend_strategies(
         exp_pnl, pnl_std, pop, breakevens = evaluate_payoff_distribution(
             forward=fwd,
             t_years=t_years,
-            sigma=eff_vol,
+            sigma=eval_vol,
             legs=legs,
             qty=qty,
             entry_cost=entry_cost,
@@ -536,8 +560,11 @@ def recommend_strategies(
             return
         if profile.require_positive_ev and exp_pnl <= 0.0:
             return
+        if pop < profile.min_pop:
+            return
 
         exp_ror = exp_pnl / total_max_loss
+        ann_exp_ror = exp_ror * (365.0 / float(max(dte, 1)))
         exp_sharpe = (exp_pnl / pnl_std) * float(np.sqrt(365.0 / dte))
         risk_pct = total_max_loss / profile.investment_capital
         be_text = _format_breakevens(direction, vol_bias, breakevens)
@@ -547,9 +574,10 @@ def recommend_strategies(
             if fit_status == "within_tolerance"
             else "exact budget"
         )
+        rr_text = f"R:R {reward_to_risk:.2f}x" if reward_to_risk is not None else "Uncapped upside"
         rationale = (
-            f"E[P&L] ₹{exp_pnl:+,.0f} ({exp_ror:+.1%} on risk, Ann. Sharpe {exp_sharpe:+.2f}); "
-            f"Fwd {fwd:,.0f}, blended vol {eff_vol:.2%} vs expiry IV {exp_iv:.2%}; "
+            f"E[P&L] ₹{exp_pnl:+,.0f} ({exp_ror:+.1%} on risk, {ann_exp_ror:+.0%} ann., {rr_text}); "
+            f"Fwd {fwd:,.0f}, skew-adj vol {eval_vol:.2%} vs leg IV {mean_leg_iv:.2%}; "
             f"{lots} lot(s) ({fit_note})."
         )
 
@@ -562,17 +590,20 @@ def recommend_strategies(
                 "trade_date": trade_day,
                 "expiry_date": expiry.strftime("%Y-%m-%d"),
                 "dte": dte,
+                "legs": list(legs),
                 "legs_summary": legs_summary,
                 "lots": lots,
                 "lot_size": lot_size,
                 "implied_forward": float(fwd),
                 "expiry_atm_iv": float(exp_iv),
-                "effective_vol": float(eff_vol),
+                "effective_vol": float(eval_vol),
                 "max_loss_total": float(total_max_loss),
                 "max_profit_total": None if total_max_profit is None else float(total_max_profit),
+                "reward_to_risk": reward_to_risk,
                 "expected_pnl": float(exp_pnl),
                 "pnl_std": float(pnl_std),
                 "expected_return_on_risk": float(exp_ror),
+                "annualized_expected_ror": float(ann_exp_ror),
                 "expected_sharpe": float(exp_sharpe),
                 "risk_pct_of_capital": float(risk_pct),
                 "risk_fit_status": fit_status,
@@ -583,7 +614,7 @@ def recommend_strategies(
             }
         )
 
-    # 1. Vertical spreads (OTM/ATM legs only — eliminates deep-ITM stale prints & fee drag)
+    # 1. Vertical spreads (OTM/ATM legs only)
     strike_step = 50.0 if sym == "NIFTY" else 100.0
     max_spread_width = 500.0 if sym == "NIFTY" else 1000.0
     spread_candidates = generate_vertical_spreads(chain, max_width=max_spread_width)
@@ -598,7 +629,7 @@ def recommend_strategies(
         _, fwd, _, _ = expiry_params[expiry]
         opt_tp: Literal["CE", "PE"] = "CE" if cand.option_type == "CE" else "PE"
 
-        # Desk execution rule: use OTM/ATM side of the chain (avoid deep-ITM legs)
+        # Use OTM/ATM side of the chain to avoid deep-ITM stale prints & fee drag
         if opt_tp == "CE" and min(spread.long_strike, spread.short_strike) < fwd - strike_step:
             continue
         if opt_tp == "PE" and max(spread.long_strike, spread.short_strike) > fwd + strike_step:
@@ -745,8 +776,8 @@ def recommend_strategies(
     if not raw_recs:
         return []
 
-    # Rank strictly by Annualized Expected Sharpe (diversified by strategy + expiry)
-    raw_recs.sort(key=lambda r: (r["expected_sharpe"], r["expected_pnl"]), reverse=True)
+    # Rank strictly by Annualized Expected Return on Max Loss (diversified by strategy + expiry)
+    raw_recs.sort(key=lambda r: (r["annualized_expected_ror"], r["expected_pnl"]), reverse=True)
     selected: list[dict] = []
     seen_buckets: set[tuple[str, str]] = set()
     for rec in raw_recs:
