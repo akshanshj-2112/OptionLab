@@ -1,4 +1,4 @@
-"""Run out-of-sample volatility backtests (NIFTY & BANKNIFTY, gross vs net NSE costs)."""
+"""Run 303-day out-of-sample volatility backtests (NIFTY & BANKNIFTY, net of NSE costs)."""
 
 from pathlib import Path
 
@@ -19,14 +19,16 @@ DATA_PATH = (
     / "data/processed/historical_options/"
     / "nifty_banknifty_2024-11-27_to_2026-11-27.csv"
 )
-FORECAST_PATH = (
-    ROOT
-    / "data/processed/ml_dataset/model_comparison/"
-    / "model_forecasts.csv"
-)
-OUTPUT_DIR = ROOT / "data/processed/volatility_forecasts"
+FORECAST_DIR = ROOT / "data/processed/volatility_forecasts"
 
-MODELS = ("Random Forest", "Historical baseline")
+HORIZON_DAYS = 5
+MODELS = (
+    "Ensemble (HAR+HGB)",
+    "Ensemble (HAR+GARCH+XGB)",
+    "HAR-RV-IV (Ridge)",
+    "GJR-GARCH(1,1)-t",
+    "EWMA (0.94)",
+)
 
 
 def load_market_data() -> pd.DataFrame:
@@ -45,28 +47,27 @@ def load_market_data() -> pd.DataFrame:
     return df
 
 
-def load_test_forecasts(underlying: str, horizon: int = 5) -> pd.DataFrame:
-    df = pd.read_csv(FORECAST_PATH, parse_dates=["trade_date"])
-    df = df[
-        df["symbol"].astype(str).str.upper().eq(underlying.upper())
-        & df["split"].eq("test")
-        & df["horizon_days"].eq(horizon)
-        & df["model"].isin(MODELS)
-    ].copy()
-    wide = df.pivot(index="trade_date", columns="model", values="forecast").reset_index()
-    return wide.dropna(subset=list(MODELS)).sort_values("trade_date").reset_index(drop=True)
+def load_walk_forward_forecasts(underlying: str) -> pd.DataFrame:
+    path = FORECAST_DIR / f"{underlying.lower()}_walk_forward_{HORIZON_DAYS}d_forecasts.csv"
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Walk-forward forecasts not found: {path}. "
+            "Run scripts/run_walk_forward_volatility_models.py first."
+        )
+    df = pd.read_csv(path, parse_dates=["trade_date"])
+    return df.dropna(subset=list(MODELS)).sort_values("trade_date").reset_index(drop=True)
 
 
 def run_for_underlying(market_data: pd.DataFrame, expiry_lookup: dict, underlying: str) -> None:
     wing_width = 500.0 if underlying == "NIFTY" else 1000.0
     max_risk = 30_000.0 if underlying == "NIFTY" else 60_000.0
     cost_model = NSEOptionCostModel()
-    forecasts = load_test_forecasts(underlying, horizon=5)
+    forecasts = load_walk_forward_forecasts(underlying)
 
     base_config = StraddleBacktestConfig(
         underlying=underlying,
-        forecast_horizon=5,
-        forecast_scale="cumulative_horizon",
+        forecast_horizon=HORIZON_DAYS,
+        forecast_scale="annualized",
         mode="adaptive",
         long_entry_ratio=1.10,
         short_entry_ratio=0.85,
@@ -83,15 +84,21 @@ def run_for_underlying(market_data: pd.DataFrame, expiry_lookup: dict, underlyin
         model_columns=MODELS,
     )
 
-    print(f"\n{'=' * 72}\n{underlying} | Eligible entry dates: {len(entries)}\n{'=' * 72}")
+    print(
+        f"\n{'=' * 92}\n"
+        f"{underlying} | Walk-Forward OOS Eligible Dates: {len(entries)} "
+        f"({entries['trade_date'].min().date()} to {entries['trade_date'].max().date()})\n"
+        f"{'=' * 92}"
+    )
+
     summary_rows = []
     all_trades = []
 
     for mode in ("long_straddle", "short_iron_butterfly", "adaptive"):
         cfg = StraddleBacktestConfig(
             underlying=underlying,
-            forecast_horizon=5,
-            forecast_scale="cumulative_horizon",
+            forecast_horizon=HORIZON_DAYS,
+            forecast_scale="annualized",
             mode=mode,
             long_entry_ratio=1.10,
             short_entry_ratio=0.85,
@@ -104,21 +111,23 @@ def run_for_underlying(market_data: pd.DataFrame, expiry_lookup: dict, underlyin
             if not trades.empty:
                 trades["mode"] = mode
                 all_trades.append(trades)
-            summary_rows.append({"underlying": underlying, "mode": mode, "model": method, **metrics.to_dict()})
+            summary_rows.append(
+                {"underlying": underlying, "mode": mode, "model": method, **metrics.to_dict()}
+            )
             print(
-                f"{method:20s} | trades={metrics.trades:2d} | win={metrics.win_rate:5.1%} | "
+                f"{method:25s} | n={metrics.trades:2d} | win={metrics.win_rate:5.1%} | "
                 f"gross=₹{metrics.gross_total_pnl:+10,.0f} | cost=₹{metrics.total_costs:6,.0f} | "
                 f"net=₹{metrics.net_total_pnl:+10,.0f} | RoR={metrics.return_on_total_max_loss:+6.1%} | "
-                f"DD={metrics.max_drawdown_r:.2f}R"
+                f"PF={metrics.profit_factor:4.2f} | DD={metrics.max_drawdown_r:.2f}R"
             )
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    FORECAST_DIR.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(summary_rows).to_csv(
-        OUTPUT_DIR / f"{underlying.lower()}_volatility_backtest_summary.csv", index=False
+        FORECAST_DIR / f"{underlying.lower()}_walk_forward_backtest_summary.csv", index=False
     )
     if all_trades:
         pd.concat(all_trades, ignore_index=True).to_csv(
-            OUTPUT_DIR / f"{underlying.lower()}_volatility_backtest_trades.csv", index=False
+            FORECAST_DIR / f"{underlying.lower()}_walk_forward_backtest_trades.csv", index=False
         )
 
 

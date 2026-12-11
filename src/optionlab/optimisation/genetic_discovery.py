@@ -1,7 +1,8 @@
 """Genetic search over repeatable, defined-risk vertical-spread rules.
 
-Selection uses entry-date chain data only. Expiry outcomes are read only by
-the evaluator, after a candidate has been selected.
+Selection uses entry-date chain data (and optional past-only volatility
+regime signals). Expiry outcomes are read only by the evaluator, after a
+candidate has been selected.
 """
 
 from __future__ import annotations
@@ -13,6 +14,12 @@ from typing import Iterable
 import numpy as np
 import pandas as pd
 
+from optionlab.backtesting.costs import (
+    NSEOptionCostModel,
+    calculate_expiry_exercise_cost,
+    calculate_option_order_cost,
+    sum_costs,
+)
 from optionlab.strategies.candidate_generator import (
     SpreadCandidate,
     generate_vertical_spreads,
@@ -26,10 +33,19 @@ from optionlab.strategies.vertical_spreads import SpreadType
 
 SPREAD_TYPES = tuple(SpreadType)
 
+VOL_REGIME_BANDS: tuple[tuple[float, float], ...] = (
+    (0.0, 10.0),   # Always active (no vol gate)
+    (0.0, 0.85),   # Rich IV (strong VRP / short-vol regime)
+    (0.0, 0.95),   # Moderately rich IV
+    (0.80, 1.15),  # Normal / balanced IV regime
+    (0.95, 10.0),  # Fair-to-cheap IV
+    (1.05, 10.0),  # Cheap IV (long-vol regime)
+)
+
 
 @dataclass(frozen=True)
 class StrategyGenome:
-    """Rule genes controlling which chain and spread to select each date."""
+    """Rule genes controlling which chain, volatility regime, and spread to select."""
 
     spread_type: SpreadType
     min_dte: int
@@ -41,6 +57,8 @@ class StrategyGenome:
     min_leg_volume: int
     max_loss_per_lot: float
     ranking: str = "liquidity"
+    min_vol_iv_ratio: float = 0.0
+    max_vol_iv_ratio: float = 10.0
 
     def __post_init__(self) -> None:
         if self.min_dte < 0 or self.max_dte < self.min_dte:
@@ -53,6 +71,8 @@ class StrategyGenome:
             raise ValueError("Liquidity and risk limits must be positive.")
         if self.ranking not in {"liquidity", "risk_adjusted"}:
             raise ValueError("Unsupported ranking rule.")
+        if self.min_vol_iv_ratio < 0 or self.max_vol_iv_ratio < self.min_vol_iv_ratio:
+            raise ValueError("Invalid volatility-to-IV ratio bounds.")
 
 
 @dataclass(frozen=True)
@@ -65,6 +85,7 @@ class DiscoveryConfig:
     seed: int = 20261208
     min_trades: int = 8
     tail_weight: float = 0.5
+    enable_vol_regime: bool = False
 
     def __post_init__(self) -> None:
         if self.population_size < 4 or self.generations < 1:
@@ -77,20 +98,31 @@ class DiscoveryConfig:
             raise ValueError("Invalid fitness settings.")
 
 
-def _gene_space(rng: random.Random) -> StrategyGenome:
+def _gene_space(rng: random.Random, *, enable_vol_regime: bool = False) -> StrategyGenome:
     min_dte = rng.choice([1, 2, 3, 5, 7, 10])
-    max_dte = min_dte + rng.choice([2, 4, 7, 10, 14])
+    max_dte = min_dte + rng.choice([2, 4, 7, 10, 14, 21])
     max_money = rng.choice([0.02, 0.03, 0.05, 0.075, 0.10])
     target_money = rng.uniform(0.0, max_money)
     target_width = rng.choice([50.0, 100.0, 150.0, 200.0, 300.0, 500.0])
     max_width = target_width * rng.choice([1.0, 1.5, 2.0])
+    if enable_vol_regime:
+        min_vr, max_vr = rng.choice(VOL_REGIME_BANDS)
+    else:
+        min_vr, max_vr = 0.0, 10.0
+
     return StrategyGenome(
-        spread_type=rng.choice(SPREAD_TYPES), min_dte=min_dte,
-        max_dte=max_dte, target_abs_moneyness=target_money,
-        max_moneyness_distance=max_money, target_width=target_width,
-        max_width=max_width, min_leg_volume=rng.choice([0, 50, 100, 250, 500]),
+        spread_type=rng.choice(SPREAD_TYPES),
+        min_dte=min_dte,
+        max_dte=max_dte,
+        target_abs_moneyness=target_money,
+        max_moneyness_distance=max_money,
+        target_width=target_width,
+        max_width=max_width,
+        min_leg_volume=rng.choice([100, 250, 500, 1000]),
         max_loss_per_lot=rng.choice([2_500, 5_000, 10_000, 20_000]),
         ranking=rng.choice(["liquidity", "risk_adjusted"]),
+        min_vol_iv_ratio=min_vr,
+        max_vol_iv_ratio=max_vr,
     )
 
 
@@ -98,11 +130,7 @@ def _prepare_entry_context(
     entry_chain: pd.DataFrame,
     candidate_universe: list[SpreadCandidate] | None = None,
 ) -> dict:
-    """Validate candidates once and cache numeric features for fast GA scoring.
-
-    All contract checks use the entry-date chain. The returned NumPy arrays are
-    immutable-by-convention and contain no expiry outcome or future price data.
-    """
+    """Validate candidates once and cache numeric features for fast GA scoring."""
     if entry_chain.empty:
         return {}
 
@@ -158,12 +186,8 @@ def _prepare_entry_context(
         symbol: pd.Timestamp(row["actual_expiry_date"]).strftime("%Y-%m-%d")
         for symbol, row in contracts.items()
     }
-    actual_expiries = set(
-        chain.actual_expiry_date.dt.strftime("%Y-%m-%d")
-    )
+    actual_expiries = set(chain.actual_expiry_date.dt.strftime("%Y-%m-%d"))
 
-    # Validate the cached universe once. Store compact numeric feature arrays;
-    # the GA then uses vectorized masks instead of repeated pandas row lookups.
     valid_candidates: list[SpreadCandidate] = []
     dtes: list[int] = []
     moneyness: list[float] = []
@@ -213,6 +237,8 @@ def _prepare_entry_context(
         long_volume = int(long_row.get("volume", 0) or 0)
         short_volume = int(short_row.get("volume", 0) or 0)
         risk = float(spread.max_loss * candidate.lot_size)
+        if spread.max_loss < 0.10 * spread.width:
+            continue
 
         index = len(valid_candidates)
         valid_candidates.append(candidate)
@@ -246,14 +272,14 @@ def select_candidate(
     max_candidates: int = 1,
     candidate_universe: list[SpreadCandidate] | None = None,
     prepared_context: dict | None = None,
+    vol_iv_ratio: float | None = None,
 ) -> list[SpreadCandidate]:
-    """Select qualifying spread(s) using entry-date data only.
-
-    If a prepared context is supplied, candidate validation and feature
-    extraction have already been performed once for this entry date.
-    """
+    """Select qualifying spread(s) using entry-date data and optional vol regime."""
     if max_candidates < 1:
         raise ValueError("max_candidates must be positive.")
+    if vol_iv_ratio is not None:
+        if not (genome.min_vol_iv_ratio <= vol_iv_ratio <= genome.max_vol_iv_ratio):
+            return []
     if entry_chain.empty and prepared_context is None:
         return []
 
@@ -340,6 +366,29 @@ def _max_drawdown(returns: Iterable[float]) -> float:
     return float(np.max(peaks - curve))
 
 
+def _calculate_spread_cost(
+    candidate: SpreadCandidate,
+    expiry_spot: float,
+    cost_model: NSEOptionCostModel,
+) -> float:
+    """Calculate total NSE brokerage, statutory fees, and slippage for a vertical spread."""
+    spread = candidate.spread
+    qty = int(candidate.lot_size)
+    if candidate.option_type.upper() == "CE":
+        long_intrinsic = max(expiry_spot - float(spread.long_strike), 0.0)
+    else:
+        long_intrinsic = max(float(spread.long_strike) - expiry_spot, 0.0)
+
+    costs = sum_costs(
+        [
+            calculate_option_order_cost(float(spread.long_premium), qty, "BUY", cost_model),
+            calculate_option_order_cost(float(spread.short_premium), qty, "SELL", cost_model),
+            calculate_expiry_exercise_cost(long_intrinsic, qty, "BUY", cost_model),
+        ]
+    )
+    return float(costs.total_cost)
+
+
 def evaluate_genome(
     genome: StrategyGenome,
     data: pd.DataFrame,
@@ -349,14 +398,26 @@ def evaluate_genome(
     outcome_cutoff: pd.Timestamp | None = None,
     candidate_cache: dict[tuple[str, str], list[SpreadCandidate]] | None = None,
     prepared_context_cache: dict[tuple[str, str], dict] | None = None,
+    vol_signal_lookup: dict[tuple[str, str], float] | None = None,
+    cost_model: NSEOptionCostModel | None = None,
 ) -> FitnessResult:
     """Backtest the frozen selection rule sequentially over the given segment."""
     outcomes: list[tuple[pd.Timestamp, float, float]] = []
     eligible_entries = 0
     purged_trades = 0
     missing_expiry_prices = 0
+
     for keys, chain in data.groupby(["trade_date", "underlying"], sort=True):
-        key = (str(keys[0]), str(keys[1]))
+        day_str = str(keys[0])[:10]
+        underlying_str = str(keys[1])
+        key = (str(keys[0]), underlying_str)
+
+        vol_ratio: float | None = None
+        if vol_signal_lookup is not None:
+            vol_ratio = vol_signal_lookup.get((day_str, underlying_str.upper()))
+            if vol_ratio is None:
+                continue
+
         universe = candidate_cache.get(key) if candidate_cache is not None else None
         prepared = (
             prepared_context_cache.get(key)
@@ -368,23 +429,44 @@ def evaluate_genome(
             chain,
             candidate_universe=universe,
             prepared_context=prepared,
+            vol_iv_ratio=vol_ratio,
         )
         if not selected:
             continue
         candidate = selected[0]
         eligible_entries += 1
-        # Keep training labels inside the segment being scored. In particular,
-        # an entry near the training boundary cannot borrow a validation expiry.
-        if outcome_cutoff is not None and pd.Timestamp(candidate.expiry_date).normalize() > pd.Timestamp(outcome_cutoff).normalize():
+        if (
+            outcome_cutoff is not None
+            and pd.Timestamp(candidate.expiry_date).normalize()
+            > pd.Timestamp(outcome_cutoff).normalize()
+        ):
             purged_trades += 1
             continue
-        if (candidate.underlying, pd.Timestamp(candidate.expiry_date).strftime("%Y-%m-%d")) not in expiry_lookup:
+        if (
+            candidate.underlying,
+            pd.Timestamp(candidate.expiry_date).strftime("%Y-%m-%d"),
+        ) not in expiry_lookup:
             missing_expiry_prices += 1
             continue
-        outcome = evaluate_candidate_on_historical_expiry(candidate, expiry_lookup).evaluation
-        outcomes.append((pd.Timestamp(candidate.expiry_date), float(outcome.return_on_max_loss), float(outcome.pnl_per_lot)))
-    # Drawdown is a path statistic, so order realized outcomes by exit/expiry
-    # date, not by when the positions were opened.
+
+        outcome = evaluate_candidate_on_historical_expiry(
+            candidate, expiry_lookup
+        ).evaluation
+        net_pnl = float(outcome.pnl_per_lot)
+        if cost_model is not None:
+            trade_cost = _calculate_spread_cost(
+                candidate,
+                float(outcome.expiry_underlying_price),
+                cost_model,
+            )
+            net_pnl -= trade_cost
+            max_loss_lot = float(candidate.spread.max_loss * candidate.lot_size)
+            ret_on_risk = net_pnl / max_loss_lot if max_loss_lot > 0 else 0.0
+        else:
+            ret_on_risk = float(outcome.return_on_max_loss)
+
+        outcomes.append((pd.Timestamp(candidate.expiry_date), ret_on_risk, net_pnl))
+
     outcomes.sort(key=lambda row: row[0])
     ratios = [row[1] for row in outcomes]
     pnls = [row[2] for row in outcomes]
@@ -399,7 +481,6 @@ def evaluate_genome(
             -1e6 + len(ratios), len(ratios), eligible_entries, purged_trades,
             missing_expiry_prices, mean, win_rate, downside, dd, float(sum(pnls)),
         )
-    # Return on defined max loss, penalized for downside volatility and drawdown.
     fitness = mean - 0.5 * downside - 0.25 * dd + config.tail_weight * tail
     return FitnessResult(
         fitness, len(arr), eligible_entries, purged_trades,
@@ -407,7 +488,12 @@ def evaluate_genome(
     )
 
 
-def _tournament(pop: list[StrategyGenome], scores: dict[StrategyGenome, float], rng: random.Random, k: int) -> StrategyGenome:
+def _tournament(
+    pop: list[StrategyGenome],
+    scores: dict[StrategyGenome, float],
+    rng: random.Random,
+    k: int,
+) -> StrategyGenome:
     entrants = rng.sample(pop, min(k, len(pop)))
     return max(entrants, key=lambda g: scores[g])
 
@@ -416,23 +502,40 @@ def _crossover(a: StrategyGenome, b: StrategyGenome, rng: random.Random) -> Stra
     vals = {}
     for name in StrategyGenome.__dataclass_fields__:
         vals[name] = getattr(rng.choice([a, b]), name)
-    # Repair related genes after recombination.
     vals["min_dte"] = min(vals["min_dte"], vals["max_dte"])
-    vals["target_abs_moneyness"] = min(vals["target_abs_moneyness"], vals["max_moneyness_distance"])
+    vals["target_abs_moneyness"] = min(
+        vals["target_abs_moneyness"], vals["max_moneyness_distance"]
+    )
     vals["target_width"] = min(vals["target_width"], vals["max_width"])
+    vals["min_vol_iv_ratio"] = min(vals["min_vol_iv_ratio"], vals["max_vol_iv_ratio"])
+    if vals["max_vol_iv_ratio"] - vals["min_vol_iv_ratio"] < 0.20:
+        vals["max_vol_iv_ratio"] = vals["min_vol_iv_ratio"] + 0.20
     return StrategyGenome(**vals)
 
 
-def _mutate(g: StrategyGenome, rng: random.Random, rate: float) -> StrategyGenome:
+def _mutate(
+    g: StrategyGenome,
+    rng: random.Random,
+    rate: float,
+    *,
+    enable_vol_regime: bool = False,
+) -> StrategyGenome:
     values = {name: getattr(g, name) for name in StrategyGenome.__dataclass_fields__}
     for name in values:
+        if not enable_vol_regime and name in ("min_vol_iv_ratio", "max_vol_iv_ratio"):
+            continue
         if rng.random() >= rate:
             continue
-        replacement = _gene_space(rng)
+        replacement = _gene_space(rng, enable_vol_regime=enable_vol_regime)
         values[name] = getattr(replacement, name)
     values["max_dte"] = max(values["min_dte"], values["max_dte"])
-    values["target_abs_moneyness"] = min(values["target_abs_moneyness"], values["max_moneyness_distance"])
+    values["target_abs_moneyness"] = min(
+        values["target_abs_moneyness"], values["max_moneyness_distance"]
+    )
     values["max_width"] = max(values["target_width"], values["max_width"])
+    values["max_vol_iv_ratio"] = max(values["min_vol_iv_ratio"], values["max_vol_iv_ratio"])
+    if enable_vol_regime and values["max_vol_iv_ratio"] - values["min_vol_iv_ratio"] < 0.20:
+        values["max_vol_iv_ratio"] = values["min_vol_iv_ratio"] + 0.20
     return StrategyGenome(**values)
 
 
@@ -440,14 +543,15 @@ def genetic_search(
     train: pd.DataFrame,
     expiry_lookup: dict[tuple[str, str], float],
     config: DiscoveryConfig = DiscoveryConfig(),
+    *,
+    vol_signal_lookup: dict[tuple[str, str], float] | None = None,
+    cost_model: NSEOptionCostModel | None = None,
 ) -> tuple[StrategyGenome, FitnessResult, list[dict[str, float]]]:
-    """Run seeded GA with cached entry-date features and no future data in selection."""
+    """Run seeded GA with cached entry-date features and optional ML vol gating + NSE costs."""
     rng = random.Random(config.seed)
     candidate_cache: dict[tuple[str, str], list[SpreadCandidate]] = {}
     prepared_context_cache: dict[tuple[str, str], dict] = {}
 
-    # Candidate generation and all entry-chain validation happen once per date.
-    # The inner GA loop thereafter applies vectorized NumPy filters/ranking.
     for keys, chain in train.groupby(["trade_date", "underlying"], sort=True):
         key = (str(keys[0]), str(keys[1]))
         valid_chain = chain[
@@ -455,14 +559,14 @@ def genetic_search(
                 pd.to_datetime(chain.actual_expiry_date).dt.normalize()
             )
         ]
-        universe = generate_vertical_spreads(
-            valid_chain,
-            max_width=1000.0,
-        )
+        universe = generate_vertical_spreads(valid_chain, max_width=1000.0)
         candidate_cache[key] = universe
         prepared_context_cache[key] = _prepare_entry_context(chain, universe)
 
-    population = [_gene_space(rng) for _ in range(config.population_size)]
+    population = [
+        _gene_space(rng, enable_vol_regime=config.enable_vol_regime)
+        for _ in range(config.population_size)
+    ]
     history: list[dict[str, float]] = []
     train_cutoff = pd.to_datetime(train.trade_date).max().normalize()
 
@@ -476,6 +580,8 @@ def genetic_search(
                 outcome_cutoff=train_cutoff,
                 candidate_cache=candidate_cache,
                 prepared_context_cache=prepared_context_cache,
+                vol_signal_lookup=vol_signal_lookup,
+                cost_model=cost_model,
             )
             for genome in set(population)
         }
@@ -489,22 +595,17 @@ def genetic_search(
 
         next_population = ranked[:config.elite_count]
         while len(next_population) < config.population_size:
-            parent1 = _tournament(
-                population, scores, rng, config.tournament_size
-            )
-            parent2 = _tournament(
-                population, scores, rng, config.tournament_size
-            )
+            parent1 = _tournament(population, scores, rng, config.tournament_size)
+            parent2 = _tournament(population, scores, rng, config.tournament_size)
             child = _mutate(
                 _crossover(parent1, parent2, rng),
                 rng,
                 config.mutation_rate,
+                enable_vol_regime=config.enable_vol_regime,
             )
             next_population.append(child)
         population = next_population
 
-    # Evaluate the final population once, then reuse those results to choose
-    # and return the winner (the previous version evaluated the winner twice).
     final_results = {
         genome: evaluate_genome(
             genome,
@@ -514,6 +615,8 @@ def genetic_search(
             outcome_cutoff=train_cutoff,
             candidate_cache=candidate_cache,
             prepared_context_cache=prepared_context_cache,
+            vol_signal_lookup=vol_signal_lookup,
+            cost_model=cost_model,
         )
         for genome in set(population)
     }
@@ -521,7 +624,11 @@ def genetic_search(
     return final, final_results[final], history
 
 
-def chronological_split(data: pd.DataFrame, train_fraction: float = .6, validation_fraction: float = .2) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+def chronological_split(
+    data: pd.DataFrame,
+    train_fraction: float = 0.6,
+    validation_fraction: float = 0.2,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Split unique dates chronologically; no random shuffling."""
     if train_fraction <= 0 or validation_fraction <= 0 or train_fraction + validation_fraction >= 1:
         raise ValueError("Fractions must be positive and leave a test segment.")
@@ -530,10 +637,16 @@ def chronological_split(data: pd.DataFrame, train_fraction: float = .6, validati
         raise ValueError("Need at least three distinct trade dates.")
     train_end = max(1, int(len(dates) * train_fraction))
     val_end = max(train_end + 1, int(len(dates) * (train_fraction + validation_fraction)))
-    val_end = min(val_end, len(dates)-1)
+    val_end = min(val_end, len(dates) - 1)
     d = pd.to_datetime(data.trade_date).dt.normalize()
-    return data.loc[d.isin(dates[:train_end])].copy(), data.loc[d.isin(dates[train_end:val_end])].copy(), data.loc[d.isin(dates[val_end:])].copy()
+    return (
+        data.loc[d.isin(dates[:train_end])].copy(),
+        data.loc[d.isin(dates[train_end:val_end])].copy(),
+        data.loc[d.isin(dates[val_end:])].copy(),
+    )
 
 
 def make_expiry_lookup(data: pd.DataFrame) -> dict[tuple[str, str], float]:
-    return build_expiry_price_lookup(data[["trade_date", "underlying", "actual_expiry_date", "underlying_price"]])
+    return build_expiry_price_lookup(
+        data[["trade_date", "underlying", "actual_expiry_date", "underlying_price"]]
+    )
